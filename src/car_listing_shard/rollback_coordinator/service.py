@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+import sqlite3
+import time
 from typing import Any, Iterable
 
 from car_listing_shard.core.shard_ledger_db import ShardLedgerDB, canonical_digest
@@ -46,8 +49,21 @@ class RollbackCoordinatorService:
         actor: str = "ops_rollback",
         reason: str = "quality_regression_rollback",
         policy_tag: str = "rollback_guard",
+        order_id: str | None = None,
     ) -> RollbackTicket:
-        """Execute an atomic multi-shard rollback and immediately invalidate caches."""
+        """Execute an atomic multi-shard rollback and immediately invalidate caches.
+
+        When a stable ``order_id`` is supplied, retries of the same rollback order
+        replay the original ``RollbackTicket`` instead of executing a second pointer
+        transition; the order→ticket binding is persisted in the WAL ledger so the
+        downstream audit issuance can anchor one canonical result to the order.
+        """
+        stable_order_id = order_id.strip() if isinstance(order_id, str) and order_id.strip() else None
+        if stable_order_id is not None:
+            replayed = self._get_rollback_order_ticket(stable_order_id)
+            if replayed is not None:
+                return replayed
+
         keys = tuple(sorted({k.strip() for k in shard_keys if k.strip()})) if shard_keys else ()
         plan = RollbackPlan(
             target_generation_id=target_generation_id,
@@ -56,7 +72,56 @@ class RollbackCoordinatorService:
             reason=reason,
             policy_tag=policy_tag,
         )
-        return execute_atomic_rollback(self.ledger_db, plan)
+        ticket = execute_atomic_rollback(self.ledger_db, plan)
+
+        if stable_order_id is not None:
+            self._store_rollback_order(stable_order_id, plan, ticket)
+        return ticket
+
+    def _get_rollback_order_ticket(self, order_id: str) -> RollbackTicket | None:
+        """Reconstruct the original ticket for a previously recorded rollback order."""
+        conn = self.ledger_db.connect()
+        try:
+            row = conn.execute(
+                "SELECT ticket_json FROM rollback_orders WHERE order_id = ?",
+                (order_id,),
+            ).fetchone()
+        finally:
+            conn.close()
+        if row is None:
+            return None
+        return RollbackTicket.from_dict(json.loads(str(row["ticket_json"])))
+
+    def _store_rollback_order(self, order_id: str, plan: RollbackPlan, ticket: RollbackTicket) -> None:
+        """Persist the stable order→ticket binding; concurrent duplicates replay."""
+        now_ms = int(time.time() * 1000)
+        ticket_json = json.dumps(ticket.to_dict(), ensure_ascii=False, sort_keys=True)
+        try:
+            with self.ledger_db.transaction(immediate=True) as conn:
+                conn.execute(
+                    """
+                    INSERT INTO rollback_orders (
+                        order_id, ticket_id, target_generation_id, shard_keys_json,
+                        actor, reason, policy_tag, ticket_json, created_at_ms
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        order_id,
+                        ticket.ticket_id,
+                        plan.target_generation_id,
+                        json.dumps(list(plan.shard_keys), ensure_ascii=False, sort_keys=True),
+                        plan.actor,
+                        plan.reason,
+                        plan.policy_tag,
+                        ticket_json,
+                        now_ms,
+                    ),
+                )
+        except sqlite3.IntegrityError:
+            # Another retry/thread recorded the same order first; its ticket is canonical.
+            replayed = self._get_rollback_order_ticket(order_id)
+            if replayed is not None:
+                return
 
     def list_rollback_history(self, limit: int = 50) -> list[GenerationHistoryEntry]:
         """Return historical rollback transitions recorded in pointer_transitions."""

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import time
+import uuid
 from pathlib import Path
 from typing import Iterable
 
@@ -58,6 +59,7 @@ class TombstoneSweeperService:
     def mark_tombstones(self, requests: Iterable[TombstoneMarkRequest]) -> list[TombstoneRecord]:
         """Write sold/delisted tombstones to SQLite WAL ledger and invalidate query cache."""
         now_ms = int(time.time() * 1000)
+        batch_key = f"tbj-{uuid.uuid4().hex[:16]}"
         written: list[TombstoneRecord] = []
         with self.ledger_db.transaction(immediate=True) as conn:
             for req in requests:
@@ -82,16 +84,33 @@ class TombstoneSweeperService:
                         """,
                         (vin, shard_key, req.reason, int(req.sold_at_ms), now_ms),
                     )
-                    written.append(
-                        TombstoneRecord(
-                            vin=vin,
-                            shard_key=shard_key,
-                            reason=req.reason,
-                            sold_at_ms=int(req.sold_at_ms),
-                            marked_at_ms=now_ms,
-                            swept_generation_id=None,
-                            status="active_tombstone",
-                        )
+                    record = TombstoneRecord(
+                        vin=vin,
+                        shard_key=shard_key,
+                        reason=req.reason,
+                        sold_at_ms=int(req.sold_at_ms),
+                        marked_at_ms=now_ms,
+                        swept_generation_id=None,
+                        status="active_tombstone",
+                    )
+                    written.append(record)
+                    # Append-only write journal gives rollback audits a monotonic watermark so
+                    # concurrent delist bursts can be detected and fully covered before signing.
+                    conn.execute(
+                        """
+                        INSERT INTO tombstone_write_journal (
+                            batch_key, vin, shard_key, reason, sold_at_ms, marked_at_ms, created_at_ms
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            batch_key,
+                            vin,
+                            shard_key,
+                            req.reason,
+                            int(req.sold_at_ms),
+                            now_ms,
+                            now_ms,
+                        ),
                     )
             if written:
                 digest = canonical_digest([r.vin for r in written])[:16]

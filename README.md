@@ -12,7 +12,7 @@
 - **乐观锁世代指针管理（`generation_pointer`）**：基于 SQLite `BEGIN IMMEDIATE` 事务与 `expected_version` 校验拒绝过时并发提交，保证多分片切换的原子性。
 - **多分片原子回滚与缓存失效（`rollback_coordinator`）**：预校验目标世代清单完整性、防止已售车源在旧世代复活，并同步递增 `cache_epoch` 即时驱逐过期查询缓存。
 - **异构融合分面检索（`facet_retriever`）**：采用分通道归一化 RRF 与有界指数邻近度融合文本 BM25 及价格/里程/车龄信号，并在零命中或空桶场景下安全返回结构化指标。
-- **跨模块审计台账（`shard_audit_trail`）**：联动校验活跃指针、磁盘清单校验和、文档数一致性、零物理僵尸约束与回滚血缘，生成持久化审计单。
+- **跨模块审计台账（`shard_audit_trail`）**：联动校验活跃指针、磁盘清单校验和、文档数一致性、零物理僵尸约束与回滚血缘，生成持久化审计单；并面向单个回滚单签发带并发裁决的审计证书——基于下架写入水位的静止检测吸收晚到墓碑、按结果能否代表最终生效状态给出裁决依据，且同一回滚单重试只回放同一份确定性证书。
 
 ## 快速运行
 
@@ -36,7 +36,15 @@ PYTHONPATH=src python3 -m car_listing_shard.cli --data-dir ./runtime_data sweep
 
 PYTHONPATH=src python3 -m car_listing_shard.cli --data-dir ./runtime_data search \
   --query "tesla battery" --region east --target-price 22 --target-mileage 12000
+
+PYTHONPATH=src python3 -m car_listing_shard.cli --data-dir ./runtime_data rollback \
+  --target-generation gen_01 --shard-key north__midrange --order-id rollback_order_001
+
+PYTHONPATH=src python3 -m car_listing_shard.cli --data-dir ./runtime_data audit-rollback \
+  --order-id rollback_order_001 --mode auto
 ```
+
+`audit-rollback`（HTTP：`POST /api/audit/rollback`，别名 `/api/rollback/audit`）为指定回滚单签发审计证书：默认等待下架墓碑写入停稳并在签发事务内重验水位，确保并发晚到下架记录不丢失；写入持续不收敛时返回 `409 audit_quiescence_timeout` 供重试；同一 `--order-id`/`--ticket-id` 的重复调用回放同一份 `rbau-*` 证书，不会产生第二份口径不同的结果。
 
 ### 3. 启动 HTTP JSON API 服务
 

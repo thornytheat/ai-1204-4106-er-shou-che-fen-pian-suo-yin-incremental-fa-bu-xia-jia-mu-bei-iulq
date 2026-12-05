@@ -41,6 +41,28 @@ class RollbackTargetError(ShardDomainError):
     """Raised when a requested rollback generation does not exist or fails verification."""
 
 
+class AuditQuiescenceTimeoutError(ShardDomainError):
+    """Raised when concurrent delist writes never settle before audit issuance deadline."""
+
+    def __init__(
+        self,
+        order_key: str,
+        watermark: dict[str, Any],
+        waited_ms: int,
+        settle_window_ms: float,
+    ) -> None:
+        self.order_key = order_key
+        self.watermark = watermark
+        self.waited_ms = waited_ms
+        self.settle_window_ms = settle_window_ms
+        super().__init__(
+            f"Rollback audit '{order_key}' deferred: tombstone writes remained active after "
+            f"{waited_ms}ms (settle window {settle_window_ms}ms); current watermark={watermark}. "
+            "Retry issuance once delist writes quiesce so the certificate can represent the "
+            "final effective state without dropping late delisting records."
+        )
+
+
 class ShardIntegrityError(ShardDomainError):
     """Raised when shard manifest checksum or zombie invariants are broken."""
 
@@ -154,6 +176,49 @@ class ShardLedgerDB:
         checksum TEXT NOT NULL,
         report_json TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS tombstone_write_journal (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        batch_key TEXT NOT NULL,
+        vin TEXT NOT NULL,
+        shard_key TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        sold_at_ms INTEGER NOT NULL,
+        marked_at_ms INTEGER NOT NULL,
+        created_at_ms INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS rollback_orders (
+        order_id TEXT PRIMARY KEY,
+        ticket_id TEXT NOT NULL,
+        target_generation_id TEXT,
+        shard_keys_json TEXT NOT NULL,
+        actor TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        policy_tag TEXT NOT NULL,
+        ticket_json TEXT NOT NULL,
+        created_at_ms INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS rollback_audit_issuances (
+        order_id TEXT PRIMARY KEY,
+        ticket_id TEXT NOT NULL,
+        certificate_id TEXT NOT NULL UNIQUE,
+        caliber TEXT NOT NULL,
+        mode TEXT NOT NULL,
+        verdict TEXT NOT NULL,
+        represents_final_state INTEGER NOT NULL,
+        coverage_complete INTEGER NOT NULL,
+        watermark_json TEXT NOT NULL,
+        boundary_json TEXT NOT NULL,
+        report_checksum TEXT NOT NULL,
+        passed INTEGER NOT NULL,
+        report_json TEXT NOT NULL,
+        created_at_ms INTEGER NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_rollback_audit_issuances_ticket
+        ON rollback_audit_issuances(ticket_id);
     """
 
     def __init__(self, data_dir: Path | str) -> None:

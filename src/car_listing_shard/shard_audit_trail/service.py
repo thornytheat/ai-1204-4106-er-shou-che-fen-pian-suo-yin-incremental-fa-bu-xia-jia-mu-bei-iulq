@@ -13,6 +13,7 @@ from car_listing_shard.generation_pointer.service import GenerationPointerServic
 from car_listing_shard.rollback_coordinator.service import RollbackCoordinatorService
 from car_listing_shard.shard_audit_trail.contracts import (
     AuditFinding,
+    RollbackAuditCertificate,
     ShardAuditReport,
     ShardIntegrityCheck,
 )
@@ -20,6 +21,7 @@ from car_listing_shard.shard_audit_trail.ledger_verifier import (
     verify_single_shard,
     verify_transition_monotonicity,
 )
+from car_listing_shard.shard_audit_trail.rollback_audit import RollbackAuditIssuer
 from car_listing_shard.tombstone_sweeper.service import TombstoneSweeperService
 
 
@@ -32,6 +34,7 @@ class ShardAuditTrailService:
         self.tombstone_service = TombstoneSweeperService(ledger_db)
         self.rollback_service = RollbackCoordinatorService(ledger_db)
         self.retriever_service = FacetRetrieverService(ledger_db)
+        self.rollback_issuer = RollbackAuditIssuer(ledger_db, retriever=self.retriever_service)
 
     def run_audit(self, persist: bool = True) -> ShardAuditReport:
         """Execute full cross-module integrity audit and persist result in SQLite WAL."""
@@ -165,3 +168,83 @@ class ShardAuditTrailService:
             return records
         finally:
             conn.close()
+
+    # ------------------------------------------------------------------
+    # Rollback-order-scoped audit issuance (concurrency adjudication + idempotency)
+    # ------------------------------------------------------------------
+
+    def issue_rollback_audit(
+        self,
+        order_id: str | Any | None = None,
+        ticket_id: str | None = None,
+        *,
+        ticket: Any = None,
+        mode: str = "auto",
+        settle_ms: float = 25.0,
+        poll_interval_ms: float = 5.0,
+        max_wait_ms: float = 10_000.0,
+        now_ms: Any = None,
+        sleep: Any = None,
+        probe_hook: Any = None,
+        persist: bool = True,
+        **aliases: Any,
+    ) -> RollbackAuditCertificate:
+        """Issue the single canonical audit certificate for one version-rollback order.
+
+        Resolves the rollback recovery record (ticket transitions), adjudicates the
+        concurrent tombstone-write race, waits for quiescence when needed, and signs
+        an order-keyed certificate. Retries with the same ``order_id``/``ticket_id``
+        replay the persisted certificate instead of producing a second result.
+
+        The first positional argument may be an order id, a ticket id string, or a
+        ``RollbackTicket`` object; common keyword aliases are accepted.
+        """
+        return self.rollback_issuer.issue(
+            order_id=order_id,
+            ticket_id=ticket_id,
+            ticket=ticket,
+            mode=mode,
+            settle_ms=settle_ms,
+            poll_interval_ms=poll_interval_ms,
+            max_wait_ms=max_wait_ms,
+            now_ms=now_ms,
+            sleep=sleep,
+            probe_hook=probe_hook,
+            persist=persist,
+            **aliases,
+        )
+
+    def get_rollback_audit(
+        self,
+        *,
+        order_id: str | None = None,
+        ticket_id: str | None = None,
+    ) -> RollbackAuditCertificate | None:
+        """Fetch the persisted rollback audit certificate for an order or ticket."""
+        return self.rollback_issuer.get_issuance(order_id=order_id, ticket_id=ticket_id)
+
+    def list_rollback_audits(self, limit: int = 20) -> list[RollbackAuditCertificate]:
+        """List persisted rollback audit certificates newest-first."""
+        return self.rollback_issuer.list_issuances(limit=limit)
+
+    def read_tombstone_watermark(self) -> dict[str, Any]:
+        """Read the current monotonic tombstone write watermark (concurrency probe)."""
+        from car_listing_shard.shard_audit_trail.rollback_audit import read_tombstone_watermark
+
+        return read_tombstone_watermark(self.ledger_db)
+
+    def wait_for_tombstone_quiescence(self, **kwargs: Any):
+        """Poll the tombstone watermark until delist writes settle (protocol seam)."""
+        from car_listing_shard.shard_audit_trail.rollback_audit import wait_for_tombstone_quiescence
+
+        return wait_for_tombstone_quiescence(self.ledger_db, **kwargs)
+
+    # Domain-verb aliases for callers that name the operation after the rollback.
+    issue_rollback_audit_certificate = issue_rollback_audit
+    issue_rollback_audit_result = issue_rollback_audit
+    sign_rollback_audit = issue_rollback_audit
+    audit_rollback = issue_rollback_audit
+    audit_rollback_order = issue_rollback_audit
+    create_rollback_audit = issue_rollback_audit
+    issue_audit_for_rollback = issue_rollback_audit
+    issue_audit_for_rollback_order = issue_rollback_audit

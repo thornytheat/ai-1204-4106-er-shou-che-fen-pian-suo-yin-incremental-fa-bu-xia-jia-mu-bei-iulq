@@ -94,11 +94,22 @@ def run_demo_scenario(data_dir: Path | None = None) -> dict[str, Any]:
             shard_keys=list(drill["rollback_shards"]),
             actor="demo_cli",
             reason="scheduled_rollback_drill",
+            order_id="demo-rollback-drill-20261204",
         )
         search_after_rollback = retriever.search(pre_sweep_query)
         # Re-sweep if rollback re-exposed a sold vehicle so final audit is cleanly verified
         post_rb_sweep = sweeper.sweep_active_shards(actor="demo_cli_post_rb")
         final_audit = auditor.run_audit(persist=True)
+
+        # Step 6: Issue the adjudicated, idempotent audit certificate for the rollback order
+        rollback_audit_cert = auditor.issue_rollback_audit(
+            order_id="demo-rollback-drill-20261204",
+            ticket_id=rb_ticket.ticket_id,
+            mode="auto",
+        )
+        rollback_audit_retry = auditor.issue_rollback_audit(
+            order_id="demo-rollback-drill-20261204",
+        )
 
         return {
             "mode": "demo",
@@ -139,6 +150,21 @@ def run_demo_scenario(data_dir: Path | None = None) -> dict[str, Any]:
                 "mismatch_count": final_audit.mismatch_count,
                 "rollback_transition_count": final_audit.rollback_transition_count,
                 "report_checksum": final_audit.report_checksum,
+            },
+            "rollback_audit": {
+                "certificate_id": rollback_audit_cert.certificate_id,
+                "order_id": rollback_audit_cert.order_id,
+                "ticket_id": rollback_audit_cert.ticket_id,
+                "caliber": rollback_audit_cert.caliber,
+                "verdict": rollback_audit_cert.adjudication.verdict,
+                "represents_final_state": rollback_audit_cert.adjudication.represents_final_state,
+                "basis_codes": list(rollback_audit_cert.adjudication.basis_codes),
+                "binding_count": len(rollback_audit_cert.version_bindings),
+                "tombstone_record_count": len(rollback_audit_cert.tombstone_records),
+                "passed": rollback_audit_cert.passed,
+                "report_checksum": rollback_audit_cert.report_checksum,
+                "retry_replayed": rollback_audit_retry.replayed,
+                "retry_same_certificate": rollback_audit_retry.certificate_id == rollback_audit_cert.certificate_id,
             },
         }
     finally:
@@ -276,6 +302,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
     rb.add_argument("--target-generation", type=str, default=None, help="Target generation ID (default: previous).")
     rb.add_argument("--shard-key", action="append", default=None, help="Optional shard keys to roll back.")
     rb.add_argument("--reason", type=str, default="cli_rollback", help="Audit reason recorded on rollback ticket.")
+    rb.add_argument("--order-id", type=str, default=None, help="Stable rollback order id for idempotent retry.")
+
+    audit_rb = subparsers.add_parser(
+        "audit-rollback",
+        aliases=["rollback-audit"],
+        help="Issue the adjudicated idempotent audit certificate for a rollback order/ticket.",
+    )
+    audit_rb.add_argument("--order-id", type=str, default=None, help="Stable rollback order id (idempotency key).")
+    audit_rb.add_argument("--ticket-id", type=str, default=None, help="Rollback ticket id (rbk-...); defaults to latest.")
+    audit_rb.add_argument(
+        "--mode",
+        choices=["auto", "quiesce", "snapshot"],
+        default="auto",
+        help="Concurrency adjudication policy: wait for tombstone quiescence (auto/quiesce) or pin start snapshot.",
+    )
+    audit_rb.add_argument("--settle-ms", type=float, default=25.0, help="Quiescence settle window in ms.")
+    audit_rb.add_argument("--poll-interval-ms", type=float, default=5.0, help="Watermark poll interval in ms.")
+    audit_rb.add_argument("--max-wait-ms", type=float, default=10000.0, help="Maximum wait for writes to settle.")
 
     srch = subparsers.add_parser("search", help="Run faceted hybrid search over active shards.")
     srch.add_argument("--query", type=str, default="", help="Free-text keyword query.")
@@ -344,8 +388,20 @@ def main(argv: list[str] | None = None) -> int:
             target_generation_id=args.target_generation,
             shard_keys=args.shard_key,
             reason=args.reason,
+            order_id=args.order_id,
         )
         output = ticket.to_dict()
+    elif args.command in {"audit-rollback", "rollback-audit"}:
+        auditor_svc = ShardAuditTrailService(ledger)
+        certificate = auditor_svc.issue_rollback_audit(
+            order_id=args.order_id,
+            ticket_id=args.ticket_id,
+            mode=args.mode,
+            settle_ms=args.settle_ms,
+            poll_interval_ms=args.poll_interval_ms,
+            max_wait_ms=args.max_wait_ms,
+        )
+        output = certificate.to_dict()
     elif args.command == "search":
         retriever = FacetRetrieverService(ledger, topology)
         resp = retriever.search(

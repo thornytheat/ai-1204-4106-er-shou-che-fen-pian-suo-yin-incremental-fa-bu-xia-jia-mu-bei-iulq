@@ -14,6 +14,7 @@ from urllib.parse import parse_qs, urlparse
 
 from car_listing_shard.attr_shard_builder.service import AttrShardBuilderService
 from car_listing_shard.core.shard_ledger_db import (
+    AuditQuiescenceTimeoutError,
     FeedValidationError,
     RollbackTargetError,
     ShardDomainError,
@@ -39,7 +40,19 @@ ROUTE_SPEC = [
     {"method": "POST", "path": "/api/rollback", "summary": "Atomically roll back shards and invalidate query cache epoch"},
     {"method": "POST", "path": "/api/search", "summary": "Faceted hybrid search with RRF rank fusion and safe empty metrics"},
     {"method": "GET", "path": "/api/audit", "summary": "Cross-module shard integrity audit and zero-zombie verification"},
+    {"method": "POST", "path": "/api/audit/rollback", "summary": "Issue the idempotent adjudicated audit certificate for one rollback order"},
+    {"method": "GET", "path": "/api/audit/rollback", "summary": "Fetch the persisted rollback audit certificate by order_id/ticket_id"},
 ]
+
+ROLLBACK_AUDIT_POST_PATHS = {
+    "/api/audit/rollback",
+    "/api/rollback/audit",
+    "/api/audit/issue-rollback",
+}
+ROLLBACK_AUDIT_GET_PATHS = {
+    "/api/audit/rollback",
+    "/api/rollback/audit",
+}
 
 
 class ShardApiContext:
@@ -171,11 +184,13 @@ def dispatch_call(
             shard_keys = payload.get("shard_keys")
             actor = str(payload.get("actor", "api_rollback"))
             reason = str(payload.get("reason", "api_triggered_rollback"))
+            order_id = payload.get("order_id") or payload.get("rollback_order_id")
             ticket = ctx.rollback.rollback(
                 target_generation_id=str(target_gen) if target_gen else None,
                 shard_keys=shard_keys if isinstance(shard_keys, list) else None,
                 actor=actor,
                 reason=reason,
+                order_id=str(order_id) if order_id else None,
             )
             return HTTPStatus.OK, ticket.to_dict()
 
@@ -209,8 +224,42 @@ def dispatch_call(
             report = ctx.auditor.run_audit(persist=True)
             return HTTPStatus.OK, report.to_dict()
 
+        if verb == "POST" and clean_path in ROLLBACK_AUDIT_POST_PATHS:
+            certificate = ctx.auditor.issue_rollback_audit(
+                order_id=payload.get("order_id") or payload.get("rollback_order_id"),
+                ticket_id=payload.get("ticket_id") or payload.get("rollback_ticket_id"),
+                mode=str(payload.get("mode", "auto")),
+                settle_ms=float(payload.get("settle_ms", 25.0)),
+                poll_interval_ms=float(payload.get("poll_interval_ms", 5.0)),
+                max_wait_ms=float(payload.get("max_wait_ms", 10000.0)),
+            )
+            return HTTPStatus.OK, certificate.to_dict()
+
+        if verb == "GET" and clean_path in ROLLBACK_AUDIT_GET_PATHS:
+            order_id = (qparams.get("order_id") or qparams.get("rollback_order_id") or [None])[0]
+            ticket_id = (qparams.get("ticket_id") or qparams.get("rollback_ticket_id") or [None])[0]
+            if not order_id and not ticket_id:
+                return HTTPStatus.OK, {
+                    "certificates": [cert.to_dict() for cert in ctx.auditor.list_rollback_audits()],
+                }
+            certificate = ctx.auditor.get_rollback_audit(order_id=order_id, ticket_id=ticket_id)
+            if certificate is None:
+                return HTTPStatus.NOT_FOUND, {
+                    "error": "rollback_audit_not_found",
+                    "detail": f"No issued rollback audit for order_id={order_id!r} ticket_id={ticket_id!r}",
+                }
+            return HTTPStatus.OK, certificate.to_dict()
+
         return HTTPStatus.NOT_FOUND, {"error": f"Route not found: {verb} {clean_path}"}
 
+    except AuditQuiescenceTimeoutError as exc:
+        return HTTPStatus.CONFLICT, {
+            "error": "audit_quiescence_timeout",
+            "detail": str(exc),
+            "retryable": True,
+            "order_id": exc.order_key,
+            "watermark": exc.watermark,
+        }
     except StalePointerVersionError as exc:
         return HTTPStatus.CONFLICT, {
             "error": "stale_pointer_version",

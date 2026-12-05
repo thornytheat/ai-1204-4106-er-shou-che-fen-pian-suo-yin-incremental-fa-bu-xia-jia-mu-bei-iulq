@@ -27,6 +27,9 @@
    - 零命中或空桶场景安全输出 `is_empty_result=True`、`coverage_ratio=0.0` 及 `None` 条件均值。
 7. **跨模块一致性审计（M7 `shard_audit_trail`）**
    - 联动 M3、M4、M5、M6 交叉核验：磁盘清单校验和、注册文档数 vs 清单文档数 vs 实际可检索文档数、物理僵尸数为 0、指针版本单调递增及回滚工单完整，落盘至 `audit_records`。
+   - **回滚单审计签发（`rollback_audit.RollbackAuditIssuer`）**：以回滚恢复记录（`pointer_transitions` 中同一 `ticket_id` 的 rollback 行）为锚，每条审计绑定精确的 `(shard_key, from_generation→to_generation, from_version→to_version, manifest_checksum)` 版本对，并快照 `tombstone_ledger` 全量下架记录与单调水位（`tombstone_write_journal.seq` + 账本内容摘要）。
+   - **并发裁决协议**：默认 `auto/quiesce` 策略轮询下架水位，要求其在 `settle_ms` 窗口内稳定；水位每次推进都重置稳定计时并计入 `observed_journal_events`，签发事务 `BEGIN IMMEDIATE` 内再次重验水位并吸收探针→加锁间隙提交的晚到下架记录，确保晚到记录进入已签发结果。写入持续不收敛时抛出 `AuditQuiescenceTimeoutError`（HTTP `409 audit_quiescence_timeout`，可重试）且不落任何有效证书——系统按"结果能否代表最终生效状态"裁决并在 `adjudication.basis_codes/basis_messages` 中说明依据。`snapshot` 快发模式固定审计起点边界，裁决为 `bound_snapshot` 且 `represents_final_state=false`，不冒充最终状态。
+   - **一单一份有效结果**：`rollback_audit_issuances` 以 `order_id` 为主键、`certificate_id` 唯一；证书标识 `rbau-<canonical-sha256[:12]>` 由口径 `rollback_order_audit_v1` + 版本绑定 + 下架水位/记录 + 核验结果确定性派生。同一回滚单（`order_id` 或 `ticket_id`）重试或并发调用均回放首份证书（`replayed=true`，同一 `certificate_id/checksum`），绝不新增第二份口径不同的结果；证书同时镜像写入 `audit_records`。
 
 ## 2. 模块依赖拓扑（无环 DAG）
 
@@ -61,7 +64,10 @@ shard_audit_trail (M7)
 | `pointer_transitions` | `transition_id` | `shard_key, from_generation_id, to_generation_id, from_version, to_version, action, ticket_id` | 追加式发布、压缩与回滚变更血缘 |
 | `tombstone_ledger` | `(vin, shard_key)` | `reason, sold_at_ms, swept_generation_id, status` | 已售/下架车源逻辑墓碑与清理状态 |
 | `cache_control` | `scope_key` | `cache_epoch, policy_digest, updated_at_ms, last_reason` | 全局缓存失效纪元与策略摘要 |
-| `audit_records` | `audit_id` | `active_shard_count, zombie_count, mismatch_count, passed, checksum, report_json` | 跨模块审计证书持久化台账 |
+| `audit_records` | `audit_id` | `active_shard_count, zombie_count, mismatch_count, passed, checksum, report_json` | 跨模块审计证书持久化台账（含 `rbau-*` 回滚单证书镜像） |
+| `tombstone_write_journal` | `seq` | `batch_key, vin, shard_key, reason, sold_at_ms, marked_at_ms, created_at_ms` | 下架写入追加日志，为审计并发静止判定提供单调水位 |
+| `rollback_orders` | `order_id` | `ticket_id, target_generation_id, shard_keys_json, actor, reason, ticket_json, created_at_ms` | 稳定回滚单 ID → 回滚工单的幂等绑定 |
+| `rollback_audit_issuances` | `order_id` | `ticket_id, certificate_id(UNIQUE), caliber, mode, verdict, represents_final_state, watermark_json, boundary_json, report_checksum, passed, report_json` | 每个回滚单唯一的审计签发台账（重试回放） |
 
 ## 4. HTTP JSON API 契约
 
@@ -73,3 +79,6 @@ shard_audit_trail (M7)
 - `POST /api/rollback`：输入 `{target_generation_id?, shard_keys?, actor?, reason?}`，执行多分片原子回滚并返回 `RollbackTicket`。
 - `POST /api/search` / `GET /api/search`：执行分面过滤与异构融合排序，返回命中列表、分面计数与安全评估指标。
 - `GET /api/audit`：默认执行实时跨模块审计并落盘；传 `?mode=history` 查询历史审计单。
+- `POST /api/audit/rollback`（别名 `POST /api/rollback/audit`）：为指定回滚单签发审计证书，入参 `{order_id?, ticket_id?, mode?: "auto"|"quiesce"|"snapshot", settle_ms?, poll_interval_ms?, max_wait_ms?}`；返回 `RollbackAuditCertificate`（含 `adjudication` 裁决与依据、`version_bindings`、`tombstone_records`、`tombstone_watermark`、`replayed`）。写入持续不收敛返回 `409 audit_quiescence_timeout`（`retryable=true`）。
+- `GET /api/audit/rollback`（别名 `GET /api/rollback/audit`）：按 `?order_id=`/`?ticket_id=` 回放已签发证书；不带参数返回全部回滚审计证书；未签发返回 `404 rollback_audit_not_found`。
+- `POST /api/rollback` 支持可选 `order_id`：同一回滚单重试回放原 `RollbackTicket`，不产生第二组指针跃迁。

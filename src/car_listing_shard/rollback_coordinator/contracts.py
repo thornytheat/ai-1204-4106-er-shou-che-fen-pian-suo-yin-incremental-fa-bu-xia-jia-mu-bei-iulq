@@ -53,6 +53,18 @@ class ShardRevertDetail:
         payload["reactivated_tombstone_vins"] = list(self.reactivated_tombstone_vins)
         return payload
 
+    @classmethod
+    def from_dict(cls, payload: dict[str, Any]) -> "ShardRevertDetail":
+        return cls(
+            shard_key=str(payload["shard_key"]),
+            from_generation_id=str(payload["from_generation_id"]),
+            to_generation_id=str(payload["to_generation_id"]),
+            from_version=int(payload["from_version"]),
+            to_version=int(payload["to_version"]),
+            target_manifest_checksum=str(payload.get("target_manifest_checksum", "")),
+            reactivated_tombstone_vins=tuple(payload.get("reactivated_tombstone_vins", ())),
+        )
+
 
 @dataclass
 class RollbackTicket:
@@ -81,3 +93,19 @@ class RollbackTicket:
             "reverted_shard_count": len(self.reverted_shards),
             "reverted_shards": [item.to_dict() for item in self.reverted_shards],
         }
+
+    @classmethod
+    def from_dict(cls, payload: dict[str, Any]) -> "RollbackTicket":
+        return cls(
+            ticket_id=str(payload["ticket_id"]),
+            executed_at_ms=int(payload["executed_at_ms"]),
+            actor=str(payload.get("actor", "")),
+            reason=str(payload.get("reason", "")),
+            cache_epoch_before=int(payload.get("cache_epoch_before", 0)),
+            cache_epoch_after=int(payload.get("cache_epoch_after", 0)),
+            policy_digest=str(payload.get("policy_digest", "")),
+            ticket_checksum=str(payload.get("ticket_checksum", "")),
+            reverted_shards=[
+                ShardRevertDetail.from_dict(item) for item in payload.get("reverted_shards", [])
+            ],
+        )
