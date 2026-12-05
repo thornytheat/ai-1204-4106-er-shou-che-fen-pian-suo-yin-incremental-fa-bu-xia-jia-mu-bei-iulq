@@ -1,0 +1,15 @@
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "${PORT:-18206}:8000"
+    environment:
+      CAR_SHARD_DATA_DIR: /tmp/car_listing_shard_runtime
+      CAR_SHARD_CONFIG: /app/configs/shard_topology.json
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 3

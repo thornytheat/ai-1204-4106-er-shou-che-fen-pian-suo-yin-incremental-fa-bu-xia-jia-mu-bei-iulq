@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "car-listing-shard"
+version = "0.1.0"
+description = "Used-car national listing attribute shard incremental publish, tombstone vacuum compaction, and multi-version rollback service."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+car-listing-shard = "car_listing_shard.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

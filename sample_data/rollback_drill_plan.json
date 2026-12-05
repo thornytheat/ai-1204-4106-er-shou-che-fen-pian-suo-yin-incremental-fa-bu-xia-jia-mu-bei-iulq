@@ -1,0 +1,36 @@
+{
+  "evaluation_ts_ms": 1765000000000,
+  "gen1_id": "gen_20261204_01",
+  "gen2_id": "gen_20261204_02",
+  "rollback_target_generation": "gen_20261204_01",
+  "rollback_shards": [
+    "north__midrange",
+    "east__premium"
+  ],
+  "verification_queries": [
+    {
+      "name": "east_ev_or_phev",
+      "text_query": "tesla battery",
+      "region_bucket": "east",
+      "target_price_wan": 22.0,
+      "target_mileage_km": 12000,
+      "top_k": 5
+    },
+    {
+      "name": "south_toyota_hybrid",
+      "text_query": "toyota camry",
+      "region_bucket": "south",
+      "target_price_wan": 17.0,
+      "target_mileage_km": 15000,
+      "top_k": 5
+    },
+    {
+      "name": "zero_hit_empty_bucket",
+      "text_query": "ferrari v12",
+      "region_bucket": "west",
+      "price_band": "economy",
+      "max_price_wan": 5.0,
+      "top_k": 5
+    }
+  ]
+}

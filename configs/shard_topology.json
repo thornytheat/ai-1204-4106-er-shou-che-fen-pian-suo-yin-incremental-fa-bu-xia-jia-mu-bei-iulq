@@ -1,0 +1,36 @@
+{
+  "service_name": "car_listing_shard",
+  "schema_version": "2026.12",
+  "regions": {
+    "north": ["beijing", "tianjin", "shijiazhuang", "zhengzhou"],
+    "east": ["shanghai", "hangzhou", "nanjing", "suzhou", "hefei"],
+    "south": ["guangzhou", "shenzhen", "foshan", "dongguan", "xiamen"],
+    "west": ["chengdu", "chongqing", "xian", "kunming"]
+  },
+  "price_bands": [
+    {"band_id": "economy", "min_wan": 0.0, "max_wan": 10.0},
+    {"band_id": "midrange", "min_wan": 10.0, "max_wan": 22.0},
+    {"band_id": "premium", "min_wan": 22.0, "max_wan": 45.0},
+    {"band_id": "luxury", "min_wan": 45.0, "max_wan": 999.0}
+  ],
+  "mileage_tiers": [
+    {"tier_id": "ultra_low", "max_km": 20000},
+    {"tier_id": "low", "max_km": 50000},
+    {"tier_id": "standard", "max_km": 100000},
+    {"tier_id": "high", "max_km": 9999999}
+  ],
+  "source_priority": {
+    "certified_inspection": 400,
+    "official_4s": 300,
+    "direct_franchise": 200,
+    "broker_agg": 100
+  },
+  "ranking_weights": {
+    "text_rrf": 0.42,
+    "price_proximity": 0.24,
+    "mileage_proximity": 0.20,
+    "age_freshness": 0.14
+  },
+  "rrf_k": 24,
+  "tombstone_vacuum_threshold": 0.15
+}
